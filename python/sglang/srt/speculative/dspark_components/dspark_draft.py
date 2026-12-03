@@ -752,7 +752,13 @@ class DraftBlockProposer:
             draft_forward_batch
         )
         if draft_sampler is not None:
-            draft_sampler.prepare_step(bs=bs, sampling_info=sampling_info)
+            draft_sampler.prepare_step(
+                bs=bs,
+                sampling_info=sampling_info,
+                # The replay reads its rows' sampling params, resolved from these.
+                slots=batch.req_pool_indices if runs_graph else None,
+                slots_cpu=batch.req_pool_indices_cpu,
+            )
         # A megakernel runtime's round passes its own; the stock round's is the store's.
         if before_forward is None and self.deferred_draft_kv is not None:
             before_forward = self.deferred_draft_kv.before_draft_forward

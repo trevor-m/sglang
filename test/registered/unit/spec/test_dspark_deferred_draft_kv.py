@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv import (
     DeferredDraftKVStore,
+    defer_context_kv_refusal,
 )
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
@@ -271,6 +272,53 @@ class TestOneLaunchStage(CustomTestCase):
                         want.zero_()
                     want[: value.numel()] = value
                     self.assertTrue(torch.equal(got[name], want), name)
+
+
+def _refusal(**overrides) -> str:
+    args = dict(
+        static_verify=True,
+        draft_is_moe=True,
+        unified_kv=False,
+        unified_memory=False,
+        hicache=False,
+        disaggregation_mode="null",
+        decode_offload=False,
+        hisparse=False,
+        attn_dp=False,
+    )
+    args.update(overrides)
+    return defer_context_kv_refusal(**args)
+
+
+class TestDeferredDraftKVRefusal(CustomTestCase):
+    def test_agg_and_pd_decode_defer(self):
+        self.assertEqual(_refusal(), "")
+        self.assertEqual(_refusal(disaggregation_mode="decode"), "")
+
+    def test_pd_prefill_is_refused(self):
+        self.assertIn("PD prefill", _refusal(disaggregation_mode="prefill"))
+
+    def test_pd_decode_offload_and_hisparse_are_refused(self):
+        self.assertIn(
+            "KV offload",
+            _refusal(disaggregation_mode="decode", decode_offload=True),
+        )
+        self.assertIn("hisparse", _refusal(disaggregation_mode="decode", hisparse=True))
+        self.assertIn("hisparse", _refusal(hisparse=True))
+
+
+class TestFlushBeforeSlotReuse(CustomTestCase):
+    def test_a_pending_staging_is_written_once(self):
+        injector = _Injector()
+        deferred_draft_kv = _deferred_draft_kv(injector)
+        _stage(deferred_draft_kv, 2)
+        deferred_draft_kv.note_staged([_staged_req() for _ in range(2)])
+        self.assertTrue(deferred_draft_kv.flush_before_slot_reuse())
+        self.assertEqual(len(injector.stores), 1)
+        self.assertFalse(deferred_draft_kv.pending)
+        self.assertEqual(deferred_draft_kv._eager_reasons, {"slot reuse": 1})
+        self.assertFalse(deferred_draft_kv.flush_before_slot_reuse())
+        self.assertEqual(len(injector.stores), 1)
 
 
 if __name__ == "__main__":

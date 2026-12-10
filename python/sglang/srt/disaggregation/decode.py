@@ -177,6 +177,9 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv import (
+    pd_decode_deferred_draft_kv,
+)
 from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
 from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.network import NetworkAddress
@@ -3095,6 +3098,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if window is not None:
                 window.reset_floor(int(req.kv.req_pool_idx), pre_alloc_fill_len(req))
 
+    def _flush_deferred_draft_kv_before_slot_reuse(self) -> None:
+        """The slots allocated next go to a KV transfer (or a retracted request's
+        restore), which is not ordered with the forward stream. A request that
+        finished in the last verify may have freed them while the DSpark worker's
+        deferred draft KV store still points at them, so that store is written now,
+        on the forward stream. Returns at once unless this process's DSpark worker
+        built the store (SGLANG_DSPARK_DEFER_CONTEXT_KV on a PD decode server)."""
+        store = pd_decode_deferred_draft_kv()
+        if store is None:
+            return
+        if get_schedule().launches_before_result:
+            with self.scheduler.forward_stream_ctx:
+                store.flush_before_slot_reuse()
+        else:
+            store.flush_before_slot_reuse()
+
     def _pre_alloc(
         self,
         req: Req,
@@ -3115,6 +3134,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if total_prefix_len is None:
             total_prefix_len = prefix_len
 
+        self._flush_deferred_draft_kv_before_slot_reuse()
         req_pool_indices = kv_storage_of(
             self.req_to_token_pool, self.token_to_kv_pool_allocator
         ).acquire([req])

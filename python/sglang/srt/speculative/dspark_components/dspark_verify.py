@@ -617,6 +617,9 @@ class DsparkVerifyEpilogue:
         )
         self.sim_seed_buf = torch.zeros((1,), dtype=torch.int32, device=device)
         self._sim_greedy_bs: Optional[int] = None
+        # The requests' host temperatures the sim bonus temperatures were staged for
+        # (begin_sim_bonus's key), or None.
+        self._sim_temperatures_key: Optional[tuple] = None
         self.stride = int(verify_num_draft_tokens)
         self.gamma = self.stride - 1
         self.commit_ctx = commit_ctx
@@ -718,16 +721,28 @@ class DsparkVerifyEpilogue:
         self.inject_gate_buf.fill_(int(armed))
         self._static_step_state = state
 
-    def begin_sim_bonus(self, bs: int, temperatures: Optional[torch.Tensor]) -> None:
+    def begin_sim_bonus(
+        self,
+        bs: int,
+        temperatures: Optional[torch.Tensor],
+        key: Optional[tuple] = None,
+    ) -> None:
         """The step's bonus temperatures (None: greedy), before replay; the seed is
-        TargetVerifyExecutor.begin_simulated_step's."""
+        TargetVerifyExecutor.begin_simulated_step's. The copy is skipped while ``key``
+        (the requests' host temperatures, in row order) repeats: it is a launch
+        between the draft and the verify, or between the verify graph and the
+        sampling-accept region's."""
         if temperatures is None:
+            self._sim_temperatures_key = None
             if self._sim_greedy_bs != bs:
                 self.sim_temperatures_buf.zero_()
                 self._sim_greedy_bs = bs
             return
+        if key is not None and key == self._sim_temperatures_key:
+            return
         self._sim_greedy_bs = None
         self.sim_temperatures_buf[:bs].copy_(temperatures.view(-1))
+        self._sim_temperatures_key = key
 
     def _static_epilogue(self, out, forward_batch) -> None:
         bs = forward_batch.batch_size

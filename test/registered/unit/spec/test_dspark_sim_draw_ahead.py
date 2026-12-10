@@ -87,5 +87,56 @@ def test_ahead_matches_after_draft():
     assert w.num_sim_draws_ahead == steps
 
 
+def test_sim_bonus_temperatures_staged_once_while_the_requests_repeat(monkeypatch):
+    """Keyed by the requests' host temperatures, begin_sim_bonus copies the device
+    temperatures only when they change; greedy clears the key and an unkeyed call
+    always copies."""
+    e = _worker()._verify_executor.verify_epilogue
+    copies = []
+    buf = e.sim_temperatures_buf
+
+    class _Buf:
+        def __getitem__(self, idx):
+            view = buf[idx]
+            return SimpleNamespace(copy_=lambda t: copies.append(t) or view.copy_(t))
+
+        def zero_(self):
+            return buf.zero_()
+
+    monkeypatch.setattr(e, "sim_temperatures_buf", _Buf())
+    reqs = [
+        SimpleNamespace(sampling_params=SimpleNamespace(temperature=t))
+        for t in (0.7, 1.0, 0.3)
+    ]
+    key = worker_mod._host_temperatures(reqs, BS)
+    assert key == (0.7, 1.0, 0.3)
+    assert worker_mod._host_temperatures(reqs, BS + 1) is None
+    assert worker_mod._host_temperatures(None, BS) is None
+    temps = torch.tensor(key)
+    e.begin_sim_bonus(BS, temps, key=key)
+    e.begin_sim_bonus(BS, temps, key=key)
+    assert len(copies) == 1
+    e.begin_sim_bonus(BS, None)  # greedy
+    assert buf[:BS].tolist() == [0.0] * BS
+    e.begin_sim_bonus(BS, temps, key=key)
+    e.begin_sim_bonus(BS, temps)  # unkeyed: always staged
+    e.begin_sim_bonus(BS, temps, key=(0.7, 1.0, 0.5))
+    assert len(copies) == 4
+    assert buf[:BS].tolist() == pytest.approx([0.7, 1.0, 0.3])
+
+
+def test_draw_ahead_passes_the_requests_key():
+    w = _worker()
+    seen = []
+    w._verify_executor.verify_epilogue.begin_sim_bonus = lambda bs, temps, key=None: (
+        seen.append(key)
+    )
+    reqs = [SimpleNamespace(sampling_params=SimpleNamespace(temperature=0.5))] * BS
+    info = SimpleNamespace(temperatures=torch.full((BS,), 0.5))
+    w._begin_simulated_step_ahead(bs=BS, simulate_bonus_sampling_info=info, reqs=reqs)
+    w._begin_simulated_step_ahead(bs=BS, simulate_bonus_sampling_info=info)
+    assert seen == [(0.5,) * BS, None]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

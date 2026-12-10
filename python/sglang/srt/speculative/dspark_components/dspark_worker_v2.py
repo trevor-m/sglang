@@ -180,6 +180,14 @@ def _validate_dp_deepep_draft(draft_spec: DraftParallelSpec) -> None:
         )
 
 
+def _host_temperatures(reqs, bs: int) -> Optional[tuple]:
+    """The requests' host temperatures in row order (what the sampling params pool
+    gathers for them), or None when the rows are not exactly these requests."""
+    if reqs is None or len(reqs) != bs:
+        return None
+    return tuple(r.sampling_params.temperature for r in reqs)
+
+
 def sim_draw_ahead_enabled(
     simulated_num_correct_drafts: Optional[torch.Tensor],
 ) -> bool:
@@ -1345,7 +1353,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
         if self._sim_draw_ahead:
             self._begin_simulated_step_ahead(
-                bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
+                bs=bs,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                reqs=batch.reqs,
             )
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
@@ -1435,6 +1445,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                         if simulate_bonus_sampling_info is None
                         else simulate_bonus_sampling_info.temperatures[:bs]
                     ),
+                    key=_host_temperatures(batch.reqs, bs),
                 )
         # The previous step's result readback reads the accept buffers this verify
         # rewrites.
@@ -1495,8 +1506,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         ):
             if simulate_bonus_sampling_info is not None:
+                # Keyed like the fold's staging: the copy (a launch between the
+                # verify graph and the region's) is skipped while the requests'
+                # temperatures repeat.
                 epilogue.begin_sim_bonus(
-                    bs, simulate_bonus_sampling_info.temperatures[:bs]
+                    bs,
+                    simulate_bonus_sampling_info.temperatures[:bs],
+                    key=_host_temperatures(batch.reqs, bs),
                 )
             region_accept = self._sampling_accept_graph.run(
                 bs=bs, target_logits=target_logits
@@ -1679,7 +1695,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             logger.info("Seq lens and bonus relayed by the verify graph (first step).")
         return relay
 
-    def _begin_simulated_step_ahead(self, *, bs: int, simulate_bonus_sampling_info):
+    def _begin_simulated_step_ahead(
+        self, *, bs: int, simulate_bonus_sampling_info, reqs=None
+    ):
         """Issued before the draft launch (neither write depends on it); a step that
         turns out not fold-eligible ignores the sim bonus buffers."""
         executor = self._verify_executor
@@ -1693,6 +1711,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     if simulate_bonus_sampling_info is None
                     else simulate_bonus_sampling_info.temperatures[:bs]
                 ),
+                key=_host_temperatures(reqs, bs),
             )
         self.num_sim_draws_ahead += 1
         if self.num_sim_draws_ahead == 1:

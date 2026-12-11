@@ -45,6 +45,7 @@ from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResu
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
     StaticVerifyIO,
+    _note_blockwise_rejection,
     accept_draft_tokens,
     build_block_accept,
 )
@@ -184,23 +185,42 @@ class DsparkSamplingAcceptGraph:
             if draft_sampler.step_logits is None
             else draft_sampler.step_logits.data_ptr(),
         )
-        region = partial(
-            epilogue.run_static,
-            io,
-            accept=partial(
+        if self._sampled_tail(graph_bs):
+            # Block-wise rejection's insert and the accept bookkeeping in the fused
+            # accept tail, bit for bit the separate ops below. The eager accept logs
+            # the rejection mode in accept_draft_tokens; this path does not reach it.
+            _note_blockwise_rejection()
+            accept = partial(
+                epilogue._accept_static_sampled,
+                draft_sampler=draft_sampler,
+                rejection_noise=self._rejection_noise,
+            )
+        else:
+            accept = partial(
                 sampling_accept_commit_lens,
                 draft_sampler=draft_sampler,
                 epilogue=epilogue,
                 tp_sync=self._tp_sync,
                 block_verification=self._block_verification,
                 rejection_noise=self._rejection_noise,
-            ),
-            gate=self._gate,
-            kv_projected=True,
+            )
+        region = partial(
+            epilogue.run_static, io, accept=accept, gate=self._gate, kv_projected=True
         )
         self.committed_engram = epilogue.engram_history() is not None
         self._run(key, region)
         return epilogue.read_accept(bs)
+
+    def _sampled_tail(self, graph_bs: int) -> bool:
+        """The region accepts through the fused accept tail: block-wise rejection
+        (whole-vocab draft logits, no block verification) without the accept-site TP
+        broadcast, at a batch size the tail serves."""
+        return (
+            self._rejection_noise is not None
+            and not self._block_verification
+            and not self._tp_sync.enabled(SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE)
+            and self._epilogue.serves_sampled_tail(graph_bs)
+        )
 
     def _run(self, key: Hashable, region: Callable[[], object]) -> None:
         graph = self._graphs.get(key)

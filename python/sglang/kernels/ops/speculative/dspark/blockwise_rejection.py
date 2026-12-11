@@ -28,6 +28,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
+from sglang.kernels.ops.speculative.dspark.static_accept_tail import SampledAccept
 
 # XORed into the server seed so the rejection draws differ from other samplers'.
 _REJECTION_NOISE_DOMAIN = 0x5B1E3C7A9D2F4E61
@@ -417,6 +418,40 @@ def blockwise_rejection_triton(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``draft_logits`` is pre-temperature, or None for a one-hot draft. Returns
     (correct_len int32, bonus int64, cap_trim_lens int32), each [bs]."""
+    state = blockwise_rejection_before_insert(
+        candidates=candidates,
+        target_logits=target_logits,
+        draft_logits=draft_logits,
+        target_temperatures=target_temperatures,
+        draft_temperatures=draft_temperatures,
+        noise=noise,
+        cutoff_verify_lens=cutoff_verify_lens,
+    )
+    bs = candidates.shape[0]
+    res_blocks = state.res_max.shape[1]
+    bonus = torch.empty((bs,), dtype=torch.int64, device=candidates.device)
+    _insert_kernel[(bs,)](
+        bonus, state.correct_len, state.raw_len, state.res_max, state.res_arg,
+        candidates, candidates.stride(0), noise.counter,
+        NUM_BLOCKS=res_blocks, PADDED_BLOCKS=triton.next_power_of_2(res_blocks),
+        num_warps=1,
+    )  # fmt: skip
+    return state.correct_len, bonus, state.cap_trim_lens
+
+
+def blockwise_rejection_before_insert(
+    *,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    draft_logits: Optional[torch.Tensor],
+    target_temperatures: torch.Tensor,
+    draft_temperatures: torch.Tensor,
+    noise: RejectionNoise,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
+) -> SampledAccept:
+    """The stats, rejection and resample kernels (CUDA); the insert (the bonus pick
+    and the counter advance) is left to the caller: ``_insert_kernel`` or the
+    sampled accept tail (static_accept_tail)."""
     bs, stride = candidates.shape
     target_vocab = target_logits.shape[-1]
     assert target_logits.stride(-1) == 1 and target_logits.shape[0] == bs * stride
@@ -437,7 +472,6 @@ def blockwise_rejection_triton(
     res_blocks = triton.cdiv(target_vocab, _RESAMPLE_BLOCK)
     res_max = torch.empty((bs, res_blocks), dtype=torch.float32, device=device)
     res_arg = torch.empty((bs, res_blocks), dtype=torch.int64, device=device)
-    bonus = torch.empty((bs,), dtype=torch.int64, device=device)
     correct_len, raw_len, trim = lens[0], lens[1], lens[2]
     t_max, t_sumexp, d_max, d_sumexp = stats[0], stats[1], stats[2], stats[3]
     d_ptr = draft_logits if has_draft else target_logits
@@ -480,13 +514,14 @@ def blockwise_rejection_triton(
         STRIDE=stride, NUM_BLOCKS=res_blocks, BLOCK=_RESAMPLE_BLOCK,
         HAS_DRAFT_LOGITS=has_draft,
     )  # fmt: skip
-    _insert_kernel[(bs,)](
-        bonus, correct_len, raw_len, res_max, res_arg,
-        candidates, candidates.stride(0), noise.counter,
-        NUM_BLOCKS=res_blocks, PADDED_BLOCKS=triton.next_power_of_2(res_blocks),
-        num_warps=1,
-    )  # fmt: skip
-    return correct_len, bonus, trim
+    return SampledAccept(
+        raw_len=raw_len,
+        correct_len=correct_len,
+        cap_trim_lens=trim,
+        res_max=res_max,
+        res_arg=res_arg,
+        counter=noise.counter,
+    )
 
 
 def blockwise_rejection_torch(

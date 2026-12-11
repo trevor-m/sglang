@@ -11,6 +11,7 @@ from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     BlockwiseRejection,
     RejectionNoise,
+    blockwise_rejection_before_insert,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
@@ -661,7 +662,7 @@ class DsparkVerifyEpilogue:
                 "DSpark fused accept tail off: the accept-site TP broadcast is selected."
             )
         self._accept_tail_bs = (int(accept_tail_min_bs), int(accept_tail_max_bs))
-        self._accept_tail_logged: set[int] = set()
+        self._accept_tail_logged: set[tuple[int, bool]] = set()
         self.gated_commit_lens_buf = torch.zeros(
             (self.max_bs,), dtype=torch.int32, device=device
         )
@@ -789,6 +790,7 @@ class DsparkVerifyEpilogue:
         self._tail_plan = (
             self._plan_tail_fold(io, bs, folds, kv_projected)
             if accept == self._accept_static_greedy
+            or getattr(accept, "func", None) == self._accept_static_sampled
             else None
         )
         self._tail_done = None
@@ -898,6 +900,86 @@ class DsparkVerifyEpilogue:
             else None
         )
 
+    def serves_sampled_tail(self, bs: int) -> bool:
+        """Whether _accept_static_sampled serves a ``bs``-row sampled static step."""
+        return self._serves_accept_tail(bs)
+
+    def _accept_static_sampled(
+        self,
+        io: StaticVerifyIO,
+        *,
+        verify_lens,
+        gate,
+        gated: bool,
+        draft_sampler,
+        rejection_noise: RejectionNoise,
+    ) -> Optional[torch.Tensor]:
+        """A sampled static step's accept (block-wise rejection) in the fused accept tail:
+        the rejection's stats / rejection / resample kernels, then one launch for its
+        insert, the simulated length and bonus (drawn at the simulated row, as the
+        region's separate accept does), the accept buffers and the folded bookkeeping;
+        bit for bit the sampling accept region's separate ops (no DSPARK_ACCEPT_SAMPLE
+        sync). ``draft_sampler``: the draft's static sampler buffers, as the region
+        reads them."""
+        bs = io.candidates.shape[0]
+        params = draft_sampler.params
+        # params.temperatures is the batch's, clamped at 1e-5
+        # (resolve_draft_params_by_slot).
+        temperatures = params.temperatures[:bs]
+        state = blockwise_rejection_before_insert(
+            candidates=io.candidates,
+            target_logits=io.logits,
+            draft_logits=(
+                None if draft_sampler.greedy_draft else draft_sampler.step_logits[:bs]
+            ),
+            target_temperatures=temperatures,
+            draft_temperatures=temperatures,
+            noise=rejection_noise,
+        )
+        bonus_parts = None
+        if self.simulated_num_correct_drafts is not None:
+            bonus_parts = (
+                *simulated_bonus_partials_graph(**self._sim_bonus_args(io.logits, bs)),
+                io.logits.shape[1],
+            )
+        self._log_accept_tail(bs, sampled=True)
+        fold = self._tail_plan
+        if fold is not None and fold.stage and not gated:
+            fold = msgspec.structs.replace(
+                fold,
+                cache_loc=None,
+                positions=None,
+                stage_loc=None,
+                stage_pos=None,
+                stage_slot=None,
+                stage_lens=None,
+            )
+        self._tail_done = fold
+        static_accept_tail(
+            candidates=io.candidates,
+            target_predict=io.candidates,  # unread with ``sampled``
+            seq_lens=io.seq_lens,
+            verify_lens=verify_lens,
+            gate=gate,
+            num_correct_drafts_out=self.num_correct_drafts_buf,
+            bonus_out=self.bonus_buf,
+            cap_trim_lens_out=self.cap_trim_lens_buf,
+            accept_lens_out=self.accept_lens_buf,
+            new_seq_lens_out=self.new_seq_lens_buf,
+            out_tokens_out=self.out_tokens_buf,
+            simulated_num_correct_drafts=self.simulated_num_correct_drafts,
+            bonus_parts=bonus_parts,
+            gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
+            fold=fold,
+            sampled=state,
+        )
+        block = self.read_block_accept_lens(bs)
+        if block is not None and not (
+            fold is not None and fold.block_accept_lens_out is not None
+        ):
+            block.copy_(self.accept_lens_buf[:bs] + self.cap_trim_lens_buf[:bs])
+        return self.gated_commit_lens_buf[:bs] if gated else None
+
     def engram_history(self) -> Optional[torch.Tensor]:
         """The engram history the static epilogue commits into, or None."""
         if self.commit_ctx is None or self.commit_ctx.resolve_engram_hasher is None:
@@ -970,19 +1052,30 @@ class DsparkVerifyEpilogue:
         """The simulated row's bonus from the buffers begin_sim_bonus staged; graph-safe."""
         return simulated_bonus_sample_graph(**self._sim_bonus_args(logits, bs))
 
-    def _log_accept_tail(self, bs: int) -> None:
-        """Once per captured batch size, from the branch that launches the kernel."""
+    def _log_accept_tail(self, bs: int, sampled: bool = False) -> None:
+        """Once per captured batch size and accept, from the branch that launches the
+        kernel."""
+        key = (bs, sampled)
         if (
-            bs in self._accept_tail_logged
+            key in self._accept_tail_logged
             or not torch.cuda.is_available()
             or not torch.cuda.is_current_stream_capturing()
         ):
             return
-        self._accept_tail_logged.add(bs)
+        self._accept_tail_logged.add(key)
+        if sampled:
+            bonus = (
+                "sim-parts"
+                if self.simulated_num_correct_drafts is not None
+                else "rejection"
+            )
+        else:
+            bonus = "sim-fold" if self.simulate_fold else "argmax"
         logger.info(
-            "DSpark verify graph bs=%d: fused accept tail (bonus=%s)",
+            "DSpark %s graph bs=%d: fused accept tail (bonus=%s)",
+            "sampling accept" if sampled else "verify",
             bs,
-            "sim-fold" if self.simulate_fold else "argmax",
+            bonus,
         )
 
     def _commit_engram_history(

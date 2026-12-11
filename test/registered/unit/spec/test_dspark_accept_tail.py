@@ -6,6 +6,7 @@ import torch
 
 from sglang.kernels.ops.speculative.dspark import static_accept_tail as sat
 from sglang.kernels.ops.speculative.dspark.static_accept_tail import (
+    SampledAccept,
     TailFold,
     static_accept_tail_torch,
 )
@@ -287,6 +288,7 @@ class TestTailFoldKernel(CustomTestCase):
                         simulated_num_correct_drafts=None,
                         bonus_parts=None,
                         fold=fold_got,
+                        sampled=None,
                     )
                     torch.cuda.synchronize()
                     for name in ref:
@@ -298,6 +300,121 @@ class TestTailFoldKernel(CustomTestCase):
                                 torch.equal(getattr(fold_got, name), want), name
                             )
                     self.assertTrue(bool((fold_got.stage_lens[bs:] == 0).all()))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+class TestSampledAcceptTail(CustomTestCase):
+    """The fused accept tail with a sampled accept: the Triton kernel's insert (the
+    capped length's bonus, else the resample's argmax over its per-block maxima, NaN
+    maxima skipped), cap trims, block accept lengths and counter advance equal the
+    torch reference, with and without the simulated length and bonus partials."""
+
+    T, BLOCKS, NSPLIT, VOCAB = 6, 5, 4, 4096
+
+    def _case(self, bs, seed, *, sim, parts):
+        T, dev = self.T, "cuda"
+        gen = torch.Generator(device=dev).manual_seed(seed)
+        candidates = torch.randint(0, self.VOCAB, (bs, T), device=dev, generator=gen)
+        raw = torch.randint(0, T, (bs,), device=dev, generator=gen).to(torch.int32)
+        capped = torch.minimum(
+            raw, torch.randint(0, T, (bs,), device=dev, generator=gen).to(torch.int32)
+        )
+        res_max = torch.randn(bs, self.BLOCKS, device=dev, generator=gen)
+        res_max[0, 1] = float("nan")
+        res_max[-1, -1] = res_max[-1].max()  # a tie: the lowest block wins
+        state = SampledAccept(
+            raw_len=raw,
+            correct_len=capped,
+            cap_trim_lens=raw - capped,
+            res_max=res_max,
+            res_arg=torch.randint(
+                0, self.VOCAB, (bs, self.BLOCKS), device=dev, generator=gen
+            ),
+            counter=torch.zeros(1, dtype=torch.int64, device=dev),
+        )
+        kw = dict(
+            candidates=candidates,
+            target_predict=candidates,
+            seq_lens=torch.randint(100, 200, (bs,), device=dev, generator=gen),
+            verify_lens=torch.full((bs,), T, dtype=torch.int64, device=dev),
+            gate=torch.ones((1,), dtype=torch.int32, device=dev),
+            simulated_num_correct_drafts=(
+                torch.full((1,), 2, dtype=torch.int64, device=dev) if sim else None
+            ),
+            bonus_parts=(
+                (
+                    torch.randn(bs, self.NSPLIT, device=dev, generator=gen),
+                    torch.randint(
+                        0, self.VOCAB, (bs, self.NSPLIT), device=dev, generator=gen
+                    ),
+                    self.VOCAB,
+                )
+                if parts
+                else None
+            ),
+        )
+        return state, kw
+
+    def _outs(self, bs, dev="cuda"):
+        pool = bs + 3
+        fold = TailFold(
+            req_pool_indices=torch.arange(bs, device=dev) + 2,
+            relay_new_seq_lens=torch.zeros(pool, dtype=torch.int64, device=dev),
+            relay_output_tokens=torch.zeros(pool, dtype=torch.int64, device=dev),
+            block_accept_lens_out=torch.zeros(bs, dtype=torch.int32, device=dev),
+        )
+        return fold, dict(
+            num_correct_drafts_out=torch.zeros(bs, dtype=torch.int64, device=dev),
+            bonus_out=torch.zeros(bs, dtype=torch.int64, device=dev),
+            cap_trim_lens_out=torch.zeros(bs, dtype=torch.int32, device=dev),
+            accept_lens_out=torch.zeros(bs, dtype=torch.int32, device=dev),
+            new_seq_lens_out=torch.zeros(bs, dtype=torch.int64, device=dev),
+            out_tokens_out=torch.zeros(bs, self.T, dtype=torch.int64, device=dev),
+            gated_commit_lens_out=torch.zeros(bs, dtype=torch.int32, device=dev),
+        )
+
+    def test_sampled_tail_matches_reference(self):
+        for bs in (1, 3, 8):
+            for sim, parts in ((False, False), (True, True), (True, False)):
+                with self.subTest(bs=bs, sim=sim, parts=parts):
+                    state, kw = self._case(
+                        bs, 7 * bs + sim + 2 * parts, sim=sim, parts=parts
+                    )
+                    ref_state = SampledAccept(
+                        **{
+                            k: getattr(state, k).clone()
+                            for k in SampledAccept.__struct_fields__
+                        }
+                    )
+                    fold_ref, ref = self._outs(bs)
+                    fold_got, got = self._outs(bs)
+                    static_accept_tail_torch(
+                        **kw, **ref, fold=fold_ref, sampled=ref_state
+                    )
+                    sat._static_accept_tail_triton(
+                        **kw, **got, fold=fold_got, sampled=state
+                    )
+                    torch.cuda.synchronize()
+                    for name in ref:
+                        self.assertTrue(torch.equal(got[name], ref[name]), name)
+                    for name in (
+                        "relay_new_seq_lens",
+                        "relay_output_tokens",
+                        "block_accept_lens_out",
+                    ):
+                        self.assertTrue(
+                            torch.equal(
+                                getattr(fold_got, name), getattr(fold_ref, name)
+                            ),
+                            name,
+                        )
+                    self.assertEqual(int(state.counter), 1)
+                    self.assertEqual(int(ref_state.counter), 1)
+                    # Block accept lengths are commit + cap trim; the trim is the
+                    # rejection's.
+                    self.assertTrue(
+                        torch.equal(got["cap_trim_lens_out"], state.cap_trim_lens)
+                    )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")

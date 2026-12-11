@@ -17,6 +17,13 @@ slot scatters and block accept lengths (DSpark post fold), the engram history co
 staging (``stage_commit``: write locations, positions, state slots and the gated commit
 lengths with zeros past the batch). Each separate op is a launch and a programmatic
 edge on the verify graph's critical path between the accept and the graph's end.
+
+A sampled static step (``sampled``, :class:`SampledAccept`) takes its lengths, cap
+trims and bonus from block-wise rejection's state before its insert kernel instead of
+the argmax ids: the tail does the insert (the capped length's bonus, else the
+resample's argmax over its per-block maxima) and advances the noise counter, bit for
+bit ``blockwise_rejection``'s ``_insert_kernel``, then the same bookkeeping; the block
+accept lengths are commit + cap trim (build_accept_outs).
 """
 
 from __future__ import annotations
@@ -34,11 +41,25 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
 )
 
 
+class SampledAccept(msgspec.Struct, frozen=True):
+    """Block-wise rejection's state before its insert kernel, per request [bs]: the
+    capped and raw accepted lengths and the cap trim, the resample's per-block Gumbel
+    maxima and arguments [bs, blocks], and the draw counter the insert advances."""
+
+    raw_len: torch.Tensor
+    correct_len: torch.Tensor
+    cap_trim_lens: torch.Tensor
+    res_max: torch.Tensor
+    res_arg: torch.Tensor
+    counter: torch.Tensor
+
+
 class TailFold(msgspec.Struct, frozen=True):
     """What the accept launch also writes (each part optional, None: not folded).
 
     ``relay_*``: FutureMap slot scatters at ``req_pool_indices`` (new seq lens, bonus).
-    ``block_accept_lens_out``: commit lengths (the static tail never cap-trims).
+    ``block_accept_lens_out``: commit + cap trim lengths (0 trim but for a sampled
+    accept).
     ``history``: the engram history [slots, width] committed at ``req_pool_indices``,
     skipped for rows with verify length 0 or a zero gate.
     ``stage_*`` (needs the gated lengths): the deferred draft-KV staging; ``stage_loc`` /
@@ -95,6 +116,12 @@ def _static_accept_tail_kernel(
     stage_pos_ptr,
     stage_slot_ptr,
     stage_lens_ptr,
+    raw_len_ptr,
+    capped_ptr,
+    trim_ptr,
+    res_max_ptr,
+    res_arg_ptr,
+    counter_ptr,
     bs,
     max_bs,
     cand_stride,
@@ -116,6 +143,9 @@ def _static_accept_tail_kernel(
     HAS_SLOT: tl.constexpr,
     NEED_SLOT: tl.constexpr,
     NEED_GATE: tl.constexpr,
+    HAS_SAMPLED: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
+    PADDED_BLOCKS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= bs:
@@ -131,7 +161,30 @@ def _static_accept_tail_kernel(
     drafts = tl.load(
         candidates_ptr + row * cand_stride + 1 + offs, mask=in_draft, other=-1
     )
-    if NEED_TARGET:
+    if HAS_SAMPLED:
+        # blockwise_rejection's _insert_kernel: the capped length's bonus.
+        num_correct = tl.load(capped_ptr + row)
+        raw = tl.load(raw_len_ptr + row)
+        if num_correct < raw:
+            # Capped by the verify budget: the bonus is the accepted draft after the cap.
+            sampled_bonus = tl.load(
+                candidates_ptr + row * cand_stride + num_correct + 1
+            ).to(tl.int64)
+        else:
+            blocks = tl.arange(0, PADDED_BLOCKS)
+            local_max = tl.load(
+                res_max_ptr + row * NUM_BLOCKS + blocks,
+                mask=blocks < NUM_BLOCKS,
+                other=float("-inf"),
+            )
+            # NaN would make argmax land in the padded tail.
+            local_max = tl.where(local_max != local_max, float("-inf"), local_max)
+            best = tl.argmax(local_max, axis=0)
+            sampled_bonus = tl.load(res_arg_ptr + row * NUM_BLOCKS + best)
+        if row == 0:
+            # The rejection's other kernels have read the counter (stream order).
+            tl.store(counter_ptr, tl.load(counter_ptr) + 1)
+    elif NEED_TARGET:
         targets = tl.load(target_ptr + row * T + offs, mask=in_draft, other=-2)
         eq = (drafts == targets) & in_draft
         num_correct = tl.min(tl.where(eq, BLOCK_T, offs), 0)
@@ -146,13 +199,18 @@ def _static_accept_tail_kernel(
         idx = tl.load(part_idx_ptr + row * NSPLIT + s)
         top = tl.max(val, axis=0)
         bonus = tl.min(tl.where(val == top, idx, vocab), axis=0).to(tl.int64)
+    elif HAS_SAMPLED:
+        bonus = sampled_bonus
     else:
         bonus = tl.load(target_ptr + row * T + correct).to(tl.int64)
     commit = correct + 1
     new_seq = tl.load(seq_lens_ptr + row) + commit
+    cap_trim = 0
+    if HAS_SAMPLED:
+        cap_trim = tl.load(trim_ptr + row).to(tl.int32)
     tl.store(correct_out_ptr + row, correct)
     tl.store(bonus_out_ptr + row, bonus)
-    tl.store(cap_trim_out_ptr + row, 0)
+    tl.store(cap_trim_out_ptr + row, cap_trim)
     tl.store(commit_out_ptr + row, commit)
     tl.store(new_seq_out_ptr + row, new_seq)
     token = tl.where(
@@ -165,7 +223,10 @@ def _static_accept_tail_kernel(
         tl.store(relay_seq_ptr + slot, new_seq.to(relay_seq_ptr.dtype.element_ty))
         tl.store(relay_tok_ptr + slot, bonus.to(relay_tok_ptr.dtype.element_ty))
     if HAS_BLOCK:
-        tl.store(block_accept_ptr + row, commit.to(block_accept_ptr.dtype.element_ty))
+        tl.store(
+            block_accept_ptr + row,
+            (commit + cap_trim).to(block_accept_ptr.dtype.element_ty),
+        )
     if NEED_GATE:
         verify_len = tl.load(verify_lens_ptr + row)
         gate = tl.load(gate_ptr)
@@ -230,11 +291,13 @@ def static_accept_tail(
     bonus_parts: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None,
     gated_commit_lens_out: Optional[torch.Tensor] = None,
     fold: Optional[TailFold] = None,
+    sampled: Optional[SampledAccept] = None,
 ) -> None:
-    """``candidates`` [bs, T] (anchor + drafts), ``target_predict`` [bs * T] argmax ids,
-    ``bonus_parts`` (part_val [bs, NSPLIT], part_idx, vocab); outputs go to rows [:bs];
-    ``fold``: the bookkeeping the same launch writes (the staging needs the gated
-    lengths)."""
+    """``candidates`` [bs, T] (anchor + drafts), ``target_predict`` [bs * T] argmax ids
+    (unread with ``sampled``), ``bonus_parts`` (part_val [bs, NSPLIT], part_idx, vocab);
+    outputs go to rows [:bs]; ``fold``: the bookkeeping the same launch writes (the
+    staging needs the gated lengths); ``sampled``: block-wise rejection's state before
+    its insert, which this launch does."""
     fn = (
         _static_accept_tail_triton
         if inputs_on_cuda(candidates)
@@ -256,6 +319,7 @@ def static_accept_tail(
         bonus_parts=bonus_parts,
         gated_commit_lens_out=gated_commit_lens_out,
         fold=fold,
+        sampled=sampled,
     )
 
 
@@ -280,6 +344,8 @@ def _static_accept_tail_triton(**kw) -> None:
     width = history.shape[1] if history is not None else 0
     max_bs = fold.stage_lens.shape[0] if stage else bs
     has_slot = stage and fold.stage_slot is not None
+    sampled = kw["sampled"]
+    res_blocks = sampled.res_max.shape[1] if sampled is not None else 1
     _static_accept_tail_kernel[(max(bs, max_bs),)](
         candidates,
         kw["target_predict"],
@@ -307,6 +373,12 @@ def _static_accept_tail_triton(**kw) -> None:
         fold.stage_pos if stage else dummy,
         fold.stage_slot if has_slot else dummy,
         fold.stage_lens if stage else dummy,
+        sampled.raw_len if sampled is not None else dummy,
+        sampled.correct_len if sampled is not None else dummy,
+        sampled.cap_trim_lens if sampled is not None else dummy,
+        sampled.res_max if sampled is not None else dummy,
+        sampled.res_arg if sampled is not None else dummy,
+        sampled.counter if sampled is not None else dummy,
         bs,
         max_bs,
         candidates.stride(0),
@@ -319,7 +391,7 @@ def _static_accept_tail_triton(**kw) -> None:
         HAS_SIM=sim is not None,
         HAS_PARTS=parts is not None,
         # The argmax ids only decide a length or bonus nothing else supplies.
-        NEED_TARGET=sim is None or parts is None,
+        NEED_TARGET=sampled is None and (sim is None or parts is None),
         HAS_GATED=gated is not None,
         HAS_RELAY=relay,
         HAS_BLOCK=block,
@@ -329,6 +401,9 @@ def _static_accept_tail_triton(**kw) -> None:
         HAS_SLOT=has_slot,
         NEED_SLOT=relay or width > 0 or has_slot,
         NEED_GATE=gated is not None or width > 0,
+        HAS_SAMPLED=sampled is not None,
+        NUM_BLOCKS=res_blocks,
+        PADDED_BLOCKS=triton.next_power_of_2(res_blocks),
         num_warps=4,
     )
 
@@ -350,15 +425,32 @@ def static_accept_tail_torch(
     bonus_parts: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None,
     gated_commit_lens_out: Optional[torch.Tensor] = None,
     fold: Optional[TailFold] = None,
+    sampled: Optional[SampledAccept] = None,
 ) -> None:
     """Reference: the same outputs from per-row torch ops (CPU or GPU), the folded
     bookkeeping as the separate ops it replaces."""
     bs, T = candidates.shape
     gamma = T - 1
-    target = target_predict.view(bs, T)
-    matches = (candidates[:, 1:] == target[:, :gamma]).to(torch.int32)
-    num_correct = matches.cumprod(dim=1).sum(dim=1).to(torch.int32)
     rows = torch.arange(bs, device=candidates.device)
+    if sampled is not None:
+        num_correct = sampled.correct_len[:bs].to(torch.int32)
+        capped_bonus = candidates.gather(
+            1, (num_correct.long() + 1).clamp_max(gamma).unsqueeze(-1)
+        ).squeeze(-1)
+        res_max = torch.nan_to_num(sampled.res_max[:bs], nan=float("-inf"))
+        resampled = (
+            sampled.res_arg[:bs]
+            .gather(1, res_max.argmax(dim=1, keepdim=True))
+            .squeeze(-1)
+        )
+        sampled_bonus = torch.where(
+            num_correct < sampled.raw_len[:bs], capped_bonus.to(torch.int64), resampled
+        )
+        sampled.counter.add_(1)
+    else:
+        target = target_predict.view(bs, T)
+        matches = (candidates[:, 1:] == target[:, :gamma]).to(torch.int32)
+        num_correct = matches.cumprod(dim=1).sum(dim=1).to(torch.int32)
     if simulated_num_correct_drafts is not None:
         correct = simulated_num_correct_drafts.repeat(bs).to(torch.int32)
     else:
@@ -368,13 +460,18 @@ def static_accept_tail_torch(
         bonus = simulated_bonus_select_partials(
             part_val=part_val[:bs], part_idx=part_idx[:bs], vocab=vocab
         )
+    elif sampled is not None:
+        bonus = sampled_bonus
     else:
         bonus = target[rows, correct.long()].to(torch.int64)
     accept = correct + 1
     new_seq = seq_lens[:bs] + accept.to(seq_lens.dtype)
     num_correct_drafts_out[:bs].copy_(correct)
     bonus_out[:bs].copy_(bonus)
-    cap_trim_lens_out[:bs].zero_()
+    if sampled is not None:
+        cap_trim_lens_out[:bs].copy_(sampled.cap_trim_lens[:bs])
+    else:
+        cap_trim_lens_out[:bs].zero_()
     accept_lens_out[:bs].copy_(accept)
     new_seq_lens_out[:bs].copy_(new_seq)
     tokens = torch.zeros((bs, T), dtype=torch.int64, device=candidates.device)
@@ -398,7 +495,9 @@ def static_accept_tail_torch(
             fold.relay_output_tokens.dtype
         )
     if fold.block_accept_lens_out is not None:
-        fold.block_accept_lens_out[:bs].copy_(accept_lens_out[:bs])
+        fold.block_accept_lens_out[:bs].copy_(
+            accept_lens_out[:bs] + cap_trim_lens_out[:bs]
+        )
     if fold.history is not None and fold.history.shape[1] > 0:
         from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
 

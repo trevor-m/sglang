@@ -38,7 +38,7 @@ def _tp_sync():
 # ---------------------------------------------------------------- GPU parity
 
 
-def _gpu_case(*, bs, graph_bs, vocab, seed):
+def _gpu_case(*, bs, graph_bs, vocab, seed, fused_accept_tail=False):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     dev = "cuda"
     target = torch.randn(graph_bs * STRIDE, vocab, device=dev, generator=gen) * 3
@@ -64,7 +64,11 @@ def _gpu_case(*, bs, graph_bs, vocab, seed):
         ),
     )
     epi = dspark_verify.DsparkVerifyEpilogue(
-        max_bs=8, verify_num_draft_tokens=STRIDE, device=dev, tp_sync=_tp_sync()
+        max_bs=8,
+        verify_num_draft_tokens=STRIDE,
+        device=dev,
+        tp_sync=_tp_sync(),
+        fused_accept_tail=fused_accept_tail,
     )
     epi.static_io[graph_bs] = io
     epi.begin_static_step(bs, armed=False)
@@ -196,6 +200,7 @@ def test_blockwise_replay_equals_eager_at_same_counter(monkeypatch, bs):
 
     io, sampler, epi = _gpu_case(bs=bs, graph_bs=bs, vocab=2048, seed=100 + bs)
     graph = _graph(epi, sampler, monkeypatch, make_rejection_noise(1234, "cuda"))
+    assert not graph._sampled_tail(bs)
     ref_noise = make_rejection_noise(1234, "cuda")
     for step in range(4):  # eager warm-up, capture + replay, then replays
         ref = _eager_reference(io, sampler, bs, rejection_noise=ref_noise)
@@ -205,6 +210,121 @@ def test_blockwise_replay_equals_eager_at_same_counter(monkeypatch, bs):
         for name in _FIELDS:
             assert torch.equal(got[name], want[name]), (step, name)
     assert graph.num_replays == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("bs", [1, 3, 8])
+def test_fused_sampled_tail_equals_eager_blockwise(monkeypatch, bs):
+    """With the fused accept tail the region runs block-wise rejection's stats /
+    rejection / resample kernels and one tail launch (the insert, the accept buffers,
+    the counter advance): equal to the eager block-wise accept at the same counter,
+    warm-up and replays alike, and the two noise counters stay in step."""
+    from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
+        make_rejection_noise,
+    )
+
+    io, sampler, epi = _gpu_case(
+        bs=bs, graph_bs=bs, vocab=2048, seed=200 + bs, fused_accept_tail=True
+    )
+    noise = make_rejection_noise(1234, "cuda")
+    graph = _graph(epi, sampler, monkeypatch, noise)
+    assert graph._sampled_tail(bs)
+    ref_noise = make_rejection_noise(1234, "cuda")
+    for step in range(4):  # eager warm-up, capture + replay, then replays
+        ref = _eager_reference(io, sampler, bs, rejection_noise=ref_noise)
+        out = graph.run(bs=bs, target_logits=io.logits)
+        torch.cuda.synchronize()
+        got, want = msgspec.structs.asdict(out), msgspec.structs.asdict(ref)
+        for name in (*_FIELDS, "cap_trim_lens"):
+            assert torch.equal(got[name], want[name]), (step, name)
+        assert torch.equal(noise.counter, ref_noise.counter), step
+    assert graph.num_replays == 3
+
+
+def test_sampled_tail_routing():
+    """The region takes the fused sampled tail only with block-wise rejection's noise,
+    without block verification or the accept-site TP broadcast, and with the
+    epilogue's fused accept tail serving the batch size."""
+    from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+
+    def region(*, noise=True, block_verification=False, sites=(), fused=True):
+        epi = SimpleNamespace(serves_sampled_tail=lambda bs: fused)
+        sync = _tp_sync()
+        sync._sites = frozenset(sites)
+        return sag.DsparkSamplingAcceptGraph(
+            epilogue=epi,
+            resolve_draft_sampler=lambda: None,
+            tp_sync=sync,
+            block_verification=block_verification,
+            device="cpu",
+            rejection_noise=object() if noise else None,
+        )
+
+    assert region()._sampled_tail(4)
+    assert not region(noise=False)._sampled_tail(4)
+    assert not region(block_verification=True)._sampled_tail(4)
+    assert not region(fused=False)._sampled_tail(4)
+    assert not region(sites=(SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,))._sampled_tail(4)
+
+
+@pytest.mark.parametrize("sampled_tail", [True, False])
+def test_the_rejection_mode_is_logged_on_the_fused_sampled_tail(
+    monkeypatch, caplog, sampled_tail
+):
+    """The fused sampled tail runs block-wise rejection without accept_draft_tokens,
+    so the region logs the rejection mode itself (once); the separate accept leaves
+    it to accept_draft_tokens."""
+    import logging
+
+    bs = 2
+    logits = torch.zeros(bs * STRIDE, 4)
+    io = SimpleNamespace(logits=logits)
+    epi = SimpleNamespace(
+        static_io={bs: io},
+        serves_sampled_tail=lambda b: sampled_tail,
+        _accept_static_sampled=lambda *a, **kw: None,
+        run_static=lambda *a, **kw: None,
+        engram_history=lambda: None,
+        read_accept=lambda b: "accept",
+    )
+    sampler = SimpleNamespace(
+        greedy_draft=True,
+        step_logits=None,
+        params=SimpleNamespace(temperatures=torch.ones(bs)),
+    )
+    graph = sag.DsparkSamplingAcceptGraph(
+        epilogue=epi,
+        resolve_draft_sampler=lambda: sampler,
+        tp_sync=_tp_sync(),
+        block_verification=False,
+        device="cpu",
+        rejection_noise=object(),
+    )
+    monkeypatch.setattr(graph, "_run", lambda key, region: None)
+    monkeypatch.setattr(dspark_verify, "_blockwise_rejection_noted", False)
+    with caplog.at_level(logging.INFO, logger=dspark_verify.logger.name):
+        for _ in range(2):
+            assert graph.run(bs=bs, target_logits=logits) == "accept"
+    lines = [
+        r
+        for r in caplog.records
+        if "sampled verify accepts use block-wise rejection" in r.getMessage()
+    ]
+    assert len(lines) == (1 if sampled_tail else 0)
+
+
+def test_serves_sampled_tail_follows_the_accept_tail_batch_range():
+    epi = dspark_verify.DsparkVerifyEpilogue.__new__(dspark_verify.DsparkVerifyEpilogue)
+    epi._fused_accept_tail = True
+    epi._accept_tail_bs = (2, 4)
+    assert [epi.serves_sampled_tail(bs) for bs in (1, 2, 4, 5)] == [
+        False,
+        True,
+        True,
+        False,
+    ]
+    epi._fused_accept_tail = False
+    assert not epi.serves_sampled_tail(3)
 
 
 if __name__ == "__main__":

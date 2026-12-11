@@ -596,6 +596,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                     static_epilogue_supported
                     and envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
                 ),
+                vocab_size=(
+                    self.model_runner.model_config.vocab_size
+                    if torch.device(self.device).type == "cuda"
+                    else None
+                ),
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,

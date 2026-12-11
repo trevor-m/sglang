@@ -19,7 +19,7 @@ kernel; only the random stream differs.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
 import msgspec
 import torch
@@ -448,10 +448,12 @@ def blockwise_rejection_before_insert(
     draft_temperatures: torch.Tensor,
     noise: RejectionNoise,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
+    after_stats: Optional[Callable[[], None]] = None,
 ) -> SampledAccept:
     """The stats, rejection and resample kernels (CUDA); the insert (the bonus pick
     and the counter advance) is left to the caller: ``_insert_kernel`` or the
-    sampled accept tail (static_accept_tail)."""
+    sampled accept tail (static_accept_tail). ``after_stats`` is called right after
+    the stats kernel's launch (a caller forks independent work there)."""
     bs, stride = candidates.shape
     target_vocab = target_logits.shape[-1]
     assert target_logits.stride(-1) == 1 and target_logits.shape[0] == bs * stride
@@ -486,6 +488,8 @@ def blockwise_rejection_before_insert(
         STRIDE=stride, NUM_BLOCKS=num_blocks, BLOCK=_STATS_BLOCK,
         HAS_DRAFT_LOGITS=has_draft,
     )  # fmt: skip
+    if after_stats is not None:
+        after_stats()
     has_cutoff = cutoff_verify_lens is not None
     verify_lens = (
         cutoff_verify_lens.to(device=device).contiguous() if has_cutoff else correct_len

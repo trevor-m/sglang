@@ -3,6 +3,7 @@ eager one at the same generator state, and greedy / ineligible steps never route
 
 import contextlib
 import sys
+from functools import partial
 from types import SimpleNamespace
 
 import msgspec
@@ -38,7 +39,15 @@ def _tp_sync():
 # ---------------------------------------------------------------- GPU parity
 
 
-def _gpu_case(*, bs, graph_bs, vocab, seed, fused_accept_tail=False):
+def _gpu_case(
+    *,
+    bs,
+    graph_bs,
+    vocab,
+    seed,
+    fused_accept_tail=False,
+    simulated_num_correct_drafts=None,
+):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     dev = "cuda"
     target = torch.randn(graph_bs * STRIDE, vocab, device=dev, generator=gen) * 3
@@ -69,6 +78,8 @@ def _gpu_case(*, bs, graph_bs, vocab, seed, fused_accept_tail=False):
         device=dev,
         tp_sync=_tp_sync(),
         fused_accept_tail=fused_accept_tail,
+        simulated_num_correct_drafts=simulated_num_correct_drafts,
+        vocab_size=vocab,
     )
     epi.static_io[graph_bs] = io
     epi.begin_static_step(bs, armed=False)
@@ -134,6 +145,153 @@ _FIELDS = (
     "new_seq_lens",
     "tokens",
 )
+
+
+def test_sim_bonus_partials_fork_after_the_stats_launch(monkeypatch):
+    """Under SGLANG_SIMULATE_ACC_LEN the sampled tail launches the simulated-row bonus
+    partials on a side stream right after the stats kernel's launch, ahead of the
+    rejection and resample kernels, from a fork point recorded after the stats
+    kernel, into buffers built with the epilogue; the forward stream joins it before
+    the tail. Real acceptance builds and forks nothing."""
+    bs, max_bs, vocab = 2, 4, 10000
+    log = []
+
+    class Stream:
+        def __init__(self, name="side", device=None):
+            self.name = name
+
+        def wait_event(self, event):
+            log.append((self.name, "wait", event.name))
+
+        def wait_stream(self, other):
+            log.append((self.name, "wait", other.name))
+
+    current = [Stream("main")]
+
+    class Event:
+        name = "fork"
+
+        def record(self):
+            log.append((current[-1].name, "record", self.name))
+
+    @contextlib.contextmanager
+    def on_stream(stream):
+        current.append(stream)
+        yield
+        current.pop()
+
+    def launch(name):
+        log.append((current[-1].name, name))
+
+    def before_insert(*, after_stats=None, **_):
+        launch("stats")
+        if after_stats is not None:
+            after_stats()
+        launch("rejection")
+        launch("resample")
+        return "state"
+
+    def partials(*, bs, out=None, **_):
+        launch("partials")
+        return out[0][:bs], out[1][:bs]
+
+    tails = []
+
+    def tail(*, bonus_parts, sampled, **_):
+        assert sampled == "state"
+        launch("tail")
+        tails.append(bonus_parts)
+
+    monkeypatch.setattr(torch.cuda, "Stream", Stream)
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "stream", on_stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current[-1])
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        dspark_verify, "blockwise_rejection_before_insert", before_insert
+    )
+    monkeypatch.setattr(dspark_verify, "simulated_bonus_partials_graph", partials)
+    monkeypatch.setattr(dspark_verify, "static_accept_tail", tail)
+    io = dspark_verify.StaticVerifyIO(
+        candidates=torch.zeros((bs, STRIDE), dtype=torch.int64),
+        logits=torch.zeros(bs * STRIDE, vocab),
+        hidden=torch.zeros(bs * STRIDE, 4),
+        seq_lens=torch.tensor([10, 20]),
+        req_pool_indices=torch.arange(bs),
+        out_cache_loc=None,
+        positions=None,
+    )
+    sampler = SimpleNamespace(
+        greedy_draft=True,
+        step_logits=None,
+        params=SimpleNamespace(temperatures=torch.ones(max_bs)),
+    )
+
+    def accept(simulated):
+        epi = dspark_verify.DsparkVerifyEpilogue(
+            max_bs=max_bs,
+            verify_num_draft_tokens=STRIDE,
+            device="cpu",
+            tp_sync=_tp_sync(),
+            simulated_num_correct_drafts=(
+                torch.zeros((1,), dtype=torch.int32) if simulated else None
+            ),
+            fused_accept_tail=True,
+            vocab_size=vocab,
+        )
+        for _ in range(2):
+            log.clear()
+            epi._accept_static_sampled(
+                io,
+                verify_lens=epi.verify_lens_buf[:bs],
+                gate=torch.ones((1,), dtype=torch.int32),
+                gated=False,
+                draft_sampler=sampler,
+                rejection_noise=None,
+            )
+            yield epi, list(log)
+
+    for epi, steps in accept(simulated=True):
+        assert steps == [
+            ("main", "stats"),
+            ("main", "record", "fork"),
+            ("side", "wait", "fork"),
+            ("side", "partials"),
+            ("main", "rejection"),
+            ("main", "resample"),
+            ("main", "wait", "side"),
+            ("main", "tail"),
+        ]
+    part_val, part_idx = epi._sim_parts
+    assert part_val.shape == (
+        max_bs,
+        dspark_verify.simulated_bonus_partials_width(vocab),
+    )
+    assert part_val.dtype == torch.float32 and part_idx.dtype == torch.int32
+    assert len(tails) == 2
+    for got_val, got_idx, got_vocab in tails:
+        assert got_val.data_ptr() == part_val.data_ptr() and got_val.shape[0] == bs
+        assert got_idx.data_ptr() == part_idx.data_ptr() and got_vocab == vocab
+    tails.clear()
+    for epi, steps in accept(simulated=False):
+        assert steps == [
+            ("main", "stats"),
+            ("main", "rejection"),
+            ("main", "resample"),
+            ("main", "tail"),
+        ]
+        assert epi._sim_parts_stream is None
+    assert tails == [None, None]
+    # Logits of another width than the buffers': the partials run in line.
+    epi = dspark_verify.DsparkVerifyEpilogue(
+        max_bs=max_bs,
+        verify_num_draft_tokens=STRIDE,
+        device="cpu",
+        tp_sync=_tp_sync(),
+        simulated_num_correct_drafts=torch.zeros((1,), dtype=torch.int32),
+        vocab_size=vocab * 4,
+    )
+    assert not epi._sim_parts_fit(io.logits)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -239,6 +397,67 @@ def test_fused_sampled_tail_equals_eager_blockwise(monkeypatch, bs):
             assert torch.equal(got[name], want[name]), (step, name)
         assert torch.equal(noise.counter, ref_noise.counter), step
     assert graph.num_replays == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("bs", [1, 3, 8])
+def test_simulated_sampled_tail_equals_the_separate_ops(monkeypatch, bs):
+    """Under SGLANG_SIMULATE_ACC_LEN the fused sampled accept tail, whose bonus partials
+    at the simulated row run on a side stream beside the rejection's kernels, equals
+    the region's separate ops (rejection, then the simulated-row bonus sample, then
+    build_block_accept) bit for bit, the noise counters in step, every step: the
+    eager warm-up, the capture (the side stream forked and joined inside it) and the
+    replays."""
+    from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
+        make_rejection_noise,
+    )
+
+    def case(fused):
+        sim = torch.zeros((1,), dtype=torch.int32, device="cuda")
+        io, sampler, epi = _gpu_case(
+            bs=bs,
+            graph_bs=bs,
+            vocab=50000,
+            seed=600 + bs,
+            fused_accept_tail=fused,
+            simulated_num_correct_drafts=sim,
+        )
+        return sim, io, sampler, epi, make_rejection_noise(2468, "cuda")
+
+    sim_f, io_f, sampler_f, epi_f, noise_f = case(True)
+    sim_r, io_r, sampler_r, epi_r, noise_r = case(False)
+    graph = _graph(epi_f, sampler_f, monkeypatch, noise_f)
+    assert graph._sampled_tail(bs)
+    gate = torch.ones((1,), dtype=torch.int32, device="cuda")
+    for step in range(5):  # eager warm-up, capture + replay, then replays
+        for sim, epi, sampler in ((sim_f, epi_f, sampler_f), (sim_r, epi_r, sampler_r)):
+            sim.fill_((step * 3) % STRIDE)
+            epi.sim_seed_buf.fill_(1000 + 17 * step)
+            epi.begin_sim_bonus(bs, sampler.params.temperatures[:bs] * (1 + step % 2))
+        out = graph.run(bs=bs, target_logits=io_f.logits)
+        epi_r.run_static(
+            io_r,
+            accept=partial(
+                sag.sampling_accept_commit_lens,
+                draft_sampler=sampler_r,
+                epilogue=epi_r,
+                tp_sync=_tp_sync(),
+                block_verification=False,
+                rejection_noise=noise_r,
+            ),
+            gate=gate,
+            kv_projected=True,
+        )
+        ref = epi_r.read_accept(bs)
+        torch.cuda.synchronize()
+        got, want = msgspec.structs.asdict(out), msgspec.structs.asdict(ref)
+        for name in (*_FIELDS, "cap_trim_lens"):
+            assert torch.equal(got[name], want[name]), (step, name)
+        assert bool((out.num_correct_drafts == sim_f).all()), step
+        assert torch.equal(noise_f.counter, noise_r.counter), step
+    assert not graph.disabled
+    assert graph.num_replays == 4
+    assert epi_f._sim_parts_stream is not None
 
 
 def test_sampled_tail_routing():

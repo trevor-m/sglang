@@ -131,6 +131,16 @@ class DeferredDraftKVStore:
             self._proj_done.record()
         self._proj_unjoined = True
 
+    @property
+    def projection_pending(self) -> bool:
+        """A forked projection the static epilogue will join (join_projection True)."""
+        return self._proj_unjoined
+
+    def note_staged_in_tail(self, *, with_state_slot: bool) -> None:
+        """The static verify's fused accept tail wrote the staging stage() would have
+        (static_accept_tail's TailFold), bit for bit."""
+        self._with_state_slot = with_state_slot
+
     def join_projection(self) -> bool:
         """In the static epilogue: wait for this graph's projection; False if none ran."""
         if not self._proj_unjoined:

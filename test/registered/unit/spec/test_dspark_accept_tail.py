@@ -4,6 +4,11 @@ from types import SimpleNamespace
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.dspark import static_accept_tail as sat
+from sglang.kernels.ops.speculative.dspark.static_accept_tail import (
+    TailFold,
+    static_accept_tail_torch,
+)
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
@@ -199,6 +204,100 @@ class TestFusedStaticAcceptTail(CustomTestCase):
                     ref = msgspec.structs.asdict(separate.read_accept(BS))
                     for field, value in ref.items():
                         self.assertTrue(torch.equal(got[field], value), field)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+class TestTailFoldKernel(CustomTestCase):
+    """The fused accept tail's fold (FutureMap scatters, block accept lengths, engram
+    history, deferred draft-KV staging with zeros past the batch) equals the separate
+    ops (static_accept_tail_torch's fold reference) bit for bit."""
+
+    T, VOCAB, POOL, HISTORY = 6, 4096, 16, 5
+
+    def _case(self, bs, max_bs, seed, *, slot):
+        dev, T = "cuda", self.T
+        gen = torch.Generator(device=dev).manual_seed(seed)
+        candidates = torch.randint(0, self.VOCAB, (bs, T), device=dev, generator=gen)
+        target = candidates.clone()
+        target[:, :-1] = candidates[:, 1:]
+        # Mismatch at a per-row column so the accept lengths differ.
+        for row in range(bs):
+            col = row % T
+            if col < T - 1:
+                target[row, col] = (target[row, col] + 1) % self.VOCAB
+        verify_lens = torch.full((bs,), T, dtype=torch.int64, device=dev)
+        verify_lens[-1] = 0  # a padded row: no history commit
+        kw = dict(
+            candidates=candidates,
+            target_predict=target.view(-1),
+            seq_lens=torch.randint(100, 200, (bs,), device=dev, generator=gen),
+            verify_lens=verify_lens,
+            gate=torch.ones((1,), dtype=torch.int32, device=dev),
+        )
+        rpi = torch.randperm(self.POOL, device=dev, generator=gen)[:bs]
+        rows = max_bs * T
+
+        def outs():
+            fold = TailFold(
+                req_pool_indices=rpi,
+                relay_new_seq_lens=torch.zeros(
+                    self.POOL, dtype=torch.int64, device=dev
+                ),
+                relay_output_tokens=torch.zeros(
+                    self.POOL, dtype=torch.int64, device=dev
+                ),
+                block_accept_lens_out=torch.zeros(bs, dtype=torch.int32, device=dev),
+                history=torch.arange(
+                    self.POOL * self.HISTORY, dtype=torch.int64, device=dev
+                ).view(self.POOL, self.HISTORY),
+                cache_loc=torch.arange(bs * T, device=dev) + 1000,
+                positions=torch.arange(bs * T, device=dev) + 70,
+                stage_loc=torch.full((rows,), -1, dtype=torch.int64, device=dev),
+                stage_pos=torch.full((rows,), -1, dtype=torch.int64, device=dev),
+                stage_slot=(
+                    torch.full((rows,), -1, dtype=torch.int64, device=dev)
+                    if slot
+                    else None
+                ),
+                stage_lens=torch.full((max_bs,), 7, dtype=torch.int32, device=dev),
+            )
+            return fold, dict(
+                num_correct_drafts_out=torch.zeros(bs, dtype=torch.int64, device=dev),
+                bonus_out=torch.zeros(bs, dtype=torch.int64, device=dev),
+                cap_trim_lens_out=torch.zeros(bs, dtype=torch.int32, device=dev),
+                accept_lens_out=torch.zeros(bs, dtype=torch.int32, device=dev),
+                new_seq_lens_out=torch.zeros(bs, dtype=torch.int64, device=dev),
+                out_tokens_out=torch.zeros(bs, T, dtype=torch.int64, device=dev),
+                gated_commit_lens_out=torch.zeros(bs, dtype=torch.int32, device=dev),
+            )
+
+        return kw, outs
+
+    def test_fold_matches_the_separate_ops(self):
+        for bs, max_bs in ((1, 4), (3, 3), (5, 8)):
+            for slot in (False, True):
+                with self.subTest(bs=bs, max_bs=max_bs, slot=slot):
+                    kw, outs = self._case(bs, max_bs, 13 * bs + slot, slot=slot)
+                    fold_ref, ref = outs()
+                    fold_got, got = outs()
+                    static_accept_tail_torch(**kw, **ref, fold=fold_ref)
+                    sat._static_accept_tail_triton(
+                        **kw,
+                        **got,
+                        simulated_num_correct_drafts=None,
+                        bonus_parts=None,
+                        fold=fold_got,
+                    )
+                    torch.cuda.synchronize()
+                    for name in ref:
+                        self.assertTrue(torch.equal(got[name], ref[name]), name)
+                    for name in TailFold.__struct_fields__:
+                        want = getattr(fold_ref, name)
+                        if want is not None:
+                            self.assertTrue(
+                                torch.equal(getattr(fold_got, name), want), name
+                            )
+                    self.assertTrue(bool((fold_got.stage_lens[bs:] == 0).all()))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")

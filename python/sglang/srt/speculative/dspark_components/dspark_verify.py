@@ -35,7 +35,10 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_partials_graph,
     simulated_bonus_sample_graph,
 )
-from sglang.kernels.ops.speculative.dspark.static_accept_tail import static_accept_tail
+from sglang.kernels.ops.speculative.dspark.static_accept_tail import (
+    TailFold,
+    static_accept_tail,
+)
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -674,6 +677,10 @@ class DsparkVerifyEpilogue:
         self._static_step_state: Optional[tuple[int, bool]] = None
         # Set when a captured static epilogue recorded the engram history commit.
         self.folds_engram_commit = False
+        # run_static -> the fused accept tail: the bookkeeping the tail may write
+        # (_tail_plan) and what it did write (_tail_done), for the current epilogue.
+        self._tail_plan: Optional[TailFold] = None
+        self._tail_done: Optional[TailFold] = None
         # Per captured static batch size; the sampling-accept region's replays read them.
         self.static_io: dict[int, StaticVerifyIO] = {}
 
@@ -774,16 +781,37 @@ class DsparkVerifyEpilogue:
         bs = io.candidates.shape[0]
         verify_lens = self.verify_lens_buf[:bs]
         folds = self.folds_static_commit
-        gated_commit_lens = accept(io, verify_lens=verify_lens, gate=gate, gated=folds)
-        # Both accept branches leave the ungated accept lengths in accept_lens_buf.
-        committed_engram = self._commit_engram_history(
-            io.candidates,
-            io.req_pool_indices,
-            self.accept_lens_buf[:bs],
-            verify_lens,
-            gate,
-        )
         if self._post_fold:
+            # The relay exists before the tail is planned: the tail may scatter into it.
+            self._ensure_future_relay(io.req_pool_indices)
+        # The fused accept tail (if it serves this accept) also writes what the plan
+        # names; the separate ops below run for whatever it did not write.
+        self._tail_plan = (
+            self._plan_tail_fold(io, bs, folds, kv_projected)
+            if accept == self._accept_static_greedy
+            else None
+        )
+        self._tail_done = None
+        try:
+            gated_commit_lens = accept(
+                io, verify_lens=verify_lens, gate=gate, gated=folds
+            )
+            done = self._tail_done
+        finally:
+            self._tail_plan = self._tail_done = None
+        # Both accept branches leave the ungated accept lengths in accept_lens_buf.
+        if done is not None and done.history is not None:
+            committed_engram = True
+        else:
+            committed_engram = self._commit_engram_history(
+                io.candidates,
+                io.req_pool_indices,
+                self.accept_lens_buf[:bs],
+                verify_lens,
+                gate,
+            )
+        # The tail scattered into the relay itself where it served the accept.
+        if self._post_fold and not (done is not None and done.relay):
             self._scatter_future_relay(io.req_pool_indices, bs)
         if not folds:
             return committed_engram
@@ -797,18 +825,28 @@ class DsparkVerifyEpilogue:
                     valid=gated_commit_lens > 0,
                 )
         cache_loc = io.out_cache_loc
+        deferred_draft_kv = self.deferred_draft_kv
+        staged_in_tail = done is not None and done.stage
         state_slot = None
-        if self.commit_ctx.kv_injector.swa_ring_size is not None:
+        if self.commit_ctx.kv_injector.swa_ring_size is not None and not (
+            staged_in_tail and deferred_draft_kv is not None
+        ):
             state_slot = (
                 io.req_pool_indices.view(-1, 1)
                 .expand(bs, self.stride)
                 .reshape(-1)
                 .contiguous()
             )
-        deferred_draft_kv = self.deferred_draft_kv
         if deferred_draft_kv is not None and (
             kv_projected or deferred_draft_kv.join_projection()
         ):
+            if staged_in_tail:
+                # The tail wrote the staging; the projection join above still orders
+                # the graph's end after the forked projection.
+                deferred_draft_kv.note_staged_in_tail(
+                    with_state_slot=done.stage_slot is not None
+                )
+                return committed_engram
             deferred_draft_kv.stage(
                 cache_loc=cache_loc,
                 positions=io.positions,
@@ -816,6 +854,7 @@ class DsparkVerifyEpilogue:
                 state_slot=state_slot,
             )
             return committed_engram
+        assert not staged_in_tail, "the tail staged a deferred store no join took"
         self.commit_ctx.kv_injector.inject_target_hidden(
             target_hidden=io.hidden,
             cache_loc=cache_loc,
@@ -838,8 +877,11 @@ class DsparkVerifyEpilogue:
                 verify_lens=verify_lens,
                 gated=gated,
             )
+            done = self._tail_done
             block = self.read_block_accept_lens(bs)
-            if block is not None:
+            if block is not None and not (
+                done is not None and done.block_accept_lens_out is not None
+            ):
                 # The static tail never cap-trims (it writes cap_trim_lens 0).
                 block.copy_(self.accept_lens_buf[:bs])
             return gated_commit_lens
@@ -882,6 +924,18 @@ class DsparkVerifyEpilogue:
                 logits.shape[1],
             )
         self._log_accept_tail(bs)
+        fold = self._tail_plan
+        if fold is not None and fold.stage and not gated:
+            fold = msgspec.structs.replace(
+                fold,
+                cache_loc=None,
+                positions=None,
+                stage_loc=None,
+                stage_pos=None,
+                stage_slot=None,
+                stage_lens=None,
+            )
+        self._tail_done = fold
         static_accept_tail(
             candidates=candidates,
             target_predict=target_predict,
@@ -897,6 +951,7 @@ class DsparkVerifyEpilogue:
             simulated_num_correct_drafts=self.simulated_num_correct_drafts,
             bonus_parts=bonus_parts,
             gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
+            fold=fold,
         )
         return self.gated_commit_lens_buf[:bs] if gated else None
 
@@ -948,20 +1003,62 @@ class DsparkVerifyEpilogue:
         )
         return True
 
+    def _plan_tail_fold(
+        self, io: StaticVerifyIO, bs: int, folds: bool, kv_projected: bool
+    ) -> Optional[TailFold]:
+        """The epilogue bookkeeping the fused accept tail can write for this batch
+        (each part bit for bit the separate op run_static would launch), or None."""
+        if not self._fused_accept_tail:
+            return None
+        # The FutureMap relay (None: post fold off, no relay to scatter into).
+        relay = self.future_relay if self._post_fold else None
+        stage = {}
+        deferred = self.deferred_draft_kv
+        if (
+            folds
+            and not self._draft_folds_static_commit
+            and deferred is not None
+            and (kv_projected or deferred.projection_pending)
+            and io.out_cache_loc is not None
+            and io.positions is not None
+        ):
+            ring = self.commit_ctx.kv_injector.swa_ring_size is not None
+            stage = dict(
+                cache_loc=io.out_cache_loc,
+                positions=io.positions,
+                stage_loc=deferred.cache_loc,
+                stage_pos=deferred.positions,
+                stage_slot=deferred.state_slot if ring else None,
+                stage_lens=deferred.commit_lens,
+            )
+        return TailFold(
+            req_pool_indices=io.req_pool_indices,
+            relay_new_seq_lens=relay.new_seq_lens if relay is not None else None,
+            relay_output_tokens=relay.output_tokens if relay is not None else None,
+            block_accept_lens_out=self.read_block_accept_lens(bs),
+            history=self.engram_history(),
+            **stage,
+        )
+
+    def _ensure_future_relay(self, req_pool_indices: torch.Tensor) -> None:
+        """Build the FutureMap relay at the first warmup and offer it (no-op after)."""
+        if self.commit_ctx is None or self.future_relay is not None:
+            return
+        assert not (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        ), "the future relay is built at a warmup, before capture"
+        self.future_relay = FutureRelayBuffers(
+            req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
+            device=req_pool_indices.device,
+        )
+        offer_future_relay_buffers(self.future_relay)
+
     def _scatter_future_relay(self, req_pool_indices: torch.Tensor, bs: int) -> None:
         """Unconditional: a step that takes another accept publishes and stashes on
         the host afterwards. Padded rows index slot 0, every pool's dummy row."""
         if self.commit_ctx is None:
             return
-        if self.future_relay is None:
-            assert not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-            ), "the future relay is built at a warmup, before capture"
-            self.future_relay = FutureRelayBuffers(
-                req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
-                device=req_pool_indices.device,
-            )
-            offer_future_relay_buffers(self.future_relay)
+        self._ensure_future_relay(req_pool_indices)
         rows = req_pool_indices[:bs].to(torch.int64)
         self.future_relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
         self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
